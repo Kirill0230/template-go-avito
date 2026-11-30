@@ -1,0 +1,12 @@
+ANALYZE
+                                                                                                                              QUERY PLAN                                                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.29..37.83 rows=100 width=40) (actual time=0.012..0.080 rows=100 loops=1)
+   Buffers: shared hit=102
+   ->  Index Scan using trips_stale_positions_idx on trips  (cost=0.29..209.03 rows=556 width=40) (actual time=0.012..0.075 rows=100 loops=1)
+         Index Cond: ((COALESCE(last_position_at, started_at) < (now() - '00:01:00'::interval)) AND (ROW(COALESCE(last_position_at, started_at), id) > ROW('2026-11-20 14:59:02.254273+00'::timestamp with time zone, '052bcfdf-d0e3-1039-2fc8-1c61f79cb49b'::uuid)))
+         Buffers: shared hit=102
+ Planning Time: 0.063 ms
+ Execution Time: 0.385 ms
+(7 rows)
+

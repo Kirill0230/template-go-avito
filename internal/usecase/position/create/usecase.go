@@ -65,7 +65,7 @@ func (s *Service) Create(ctx context.Context, position model.TripPosition) (*mod
 		return nil, err
 	}
 
-	s.pending.Cancel(position.TripID)
+	s.pending.Cancel(ctx, position.TripID)
 	s.metrics.PositionSaved(ctx)
 	return saved, nil
 }

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/goleak"
 
 	"github.com/Kirill0230/template-go-avito/internal/model"
@@ -40,8 +39,10 @@ func (r staticRepository) ListStale(
 }
 
 type metricsSpy struct {
-	stale chan string
-	rows  chan int64
+	stale    chan string
+	rows     chan int64
+	requests chan string
+	queue    chan int64
 }
 
 func (m *metricsSpy) StaleCheck(_ context.Context, result string) {
@@ -49,9 +50,25 @@ func (m *metricsSpy) StaleCheck(_ context.Context, result string) {
 		m.stale <- result
 	}
 }
-func (*metricsSpy) QueueChanged(context.Context, int64)                    {}
-func (*metricsSpy) ActiveWorkersChanged(context.Context, int64)            {}
-func (*metricsSpy) PositionRequest(context.Context, string, time.Duration) {}
+
+func (m *metricsSpy) QueueChanged(_ context.Context, delta int64) {
+	if m.queue != nil {
+		m.queue <- delta
+	}
+}
+func (*metricsSpy) ActiveWorkersChanged(context.Context, int64) {}
+func (m *metricsSpy) PositionRequest(_ context.Context, result string, _ time.Duration) {
+	if m.requests != nil {
+		m.requests <- result
+	}
+}
+
+func (m *metricsSpy) PositionRequestCancelled(context.Context) {
+	if m.requests != nil {
+		m.requests <- resultCancelled
+	}
+}
+
 func (m *metricsSpy) RowsRead(_ context.Context, rows int64) {
 	if m.rows != nil {
 		m.rows <- rows
@@ -95,10 +112,7 @@ func TestDuplicateTripIsNotQueuedTwice(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	worker := testWorker(staticRepository{[]model.StaleTrip{trip}}, pushFunc(func(context.Context, uuid.UUID, uuid.UUID) error {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
+		close(started)
 		<-release
 		return nil
 	}), metrics, 1, 1, ticker)
@@ -123,21 +137,25 @@ func TestCanceledQueuedTripIsSkipped(t *testing.T) {
 	second := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
 	started := make(chan uuid.UUID, 2)
 	release := make(chan struct{})
+	metrics := &metricsSpy{stale: make(chan string, 2), requests: make(chan string, 2)}
 	worker := testWorker(staticRepository{}, pushFunc(func(_ context.Context, _, tripID uuid.UUID) error {
 		started <- tripID
 		if tripID == first.ID {
 			<-release
 		}
 		return nil
-	}), &metricsSpy{stale: make(chan string, 2)}, 1, 2, &manualTicker{ticks: make(chan time.Time)})
+	}), metrics, 1, 2, &manualTicker{ticks: make(chan time.Time)})
 	worker.Start(context.Background())
 
-	worker.enqueue(context.Background(), first, trace.SpanContext{})
+	worker.enqueue(context.Background(), first)
 	if got := <-started; got != first.ID {
 		t.Fatalf("started trip = %s", got)
 	}
-	worker.enqueue(context.Background(), second, trace.SpanContext{})
-	worker.Cancel(second.ID)
+	worker.enqueue(context.Background(), second)
+	worker.Cancel(context.Background(), second.ID)
+	if result := <-metrics.requests; result != resultCancelled {
+		t.Fatalf("cancel metric result = %q, want %q", result, resultCancelled)
+	}
 	close(release)
 	stopWorker(t, worker)
 
@@ -148,13 +166,113 @@ func TestCanceledQueuedTripIsSkipped(t *testing.T) {
 	}
 }
 
+func TestCancelDoesNotRemoveRunningTaskFromDeduplication(t *testing.T) {
+	trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	metrics := &metricsSpy{requests: make(chan string, 1)}
+	worker := testWorker(staticRepository{}, pushFunc(func(context.Context, uuid.UUID, uuid.UUID) error {
+		close(started)
+		<-release
+		return nil
+	}), metrics, 1, 1, &manualTicker{ticks: make(chan time.Time)})
+	worker.Start(context.Background())
+	worker.enqueue(context.Background(), trip)
+	<-started
+
+	worker.Cancel(context.Background(), trip.ID)
+	if result, _ := worker.enqueue(context.Background(), trip); result != resultDuplicate {
+		t.Fatalf("enqueue during running push = %q, want %q", result, resultDuplicate)
+	}
+	select {
+	case result := <-metrics.requests:
+		t.Fatalf("running task recorded unexpected result %q", result)
+	default:
+	}
+
+	close(release)
+	stopWorker(t, worker)
+}
+
+type blockingRepository struct {
+	trip     model.StaleTrip
+	selected chan struct{}
+	release  chan struct{}
+}
+
+func (r *blockingRepository) ListStale(
+	context.Context,
+	time.Duration,
+	*model.StaleTripCursor,
+	int,
+) ([]model.StaleTrip, error) {
+	close(r.selected)
+	<-r.release
+	return []model.StaleTrip{r.trip}, nil
+}
+
+func TestCoordinateBetweenSelectAndEnqueueSkipsTask(t *testing.T) {
+	trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
+	repository := &blockingRepository{
+		trip: trip, selected: make(chan struct{}), release: make(chan struct{}),
+	}
+	ticker := &manualTicker{ticks: make(chan time.Time)}
+	metrics := &metricsSpy{rows: make(chan int64, 1)}
+	worker := testWorker(repository, pushFunc(func(context.Context, uuid.UUID, uuid.UUID) error {
+		t.Fatal("push called for a trip canceled during scan")
+		return nil
+	}), metrics, 0, 1, ticker)
+	worker.Start(context.Background())
+
+	ticker.ticks <- time.Now()
+	<-repository.selected
+	worker.Cancel(context.Background(), trip.ID)
+	close(repository.release)
+	if rows := <-metrics.rows; rows != 1 {
+		t.Fatalf("rows read = %d, want 1", rows)
+	}
+	if len(worker.queue) != 0 {
+		t.Fatalf("queue length = %d, want 0", len(worker.queue))
+	}
+	stopWorker(t, worker)
+}
+
+func TestShutdownTimeoutStopsTakingQueuedTasks(t *testing.T) {
+	now := time.Now()
+	first := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), SilentSince: now.Add(-time.Hour)}
+	second := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), SilentSince: now}
+	started := make(chan uuid.UUID, 2)
+	worker := testWorker(staticRepository{}, pushFunc(func(ctx context.Context, _, tripID uuid.UUID) error {
+		started <- tripID
+		<-ctx.Done()
+		return ctx.Err()
+	}), &metricsSpy{}, 1, 2, &manualTicker{ticks: make(chan time.Time)})
+	worker.Start(context.Background())
+	worker.enqueue(context.Background(), first)
+	worker.enqueue(context.Background(), second)
+	if got := <-started; got != first.ID {
+		t.Fatalf("started trip = %s, want %s", got, first.ID)
+	}
+
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := worker.Stop(shutdownCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stop() error = %v, want context canceled", err)
+	}
+	select {
+	case got := <-started:
+		t.Fatalf("started queued trip after shutdown timeout: %s", got)
+	default:
+	}
+}
+
 func TestFullQueueDropsWithoutBlocking(t *testing.T) {
 	worker := testWorker(staticRepository{}, pushFunc(func(context.Context, uuid.UUID, uuid.UUID) error { return nil }), &metricsSpy{stale: make(chan string, 2)}, 0, 1, &manualTicker{ticks: make(chan time.Time)})
 	old := time.Now().Add(-time.Hour)
-	if got, _ := worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), SilentSince: old}, trace.SpanContext{}); got != resultQueued {
+	if got, _ := worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), SilentSince: old}); got != resultQueued {
 		t.Fatalf("first enqueue = %q", got)
 	}
-	if got, _ := worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), SilentSince: old.Add(time.Minute)}, trace.SpanContext{}); got != resultDropped {
+	if got, _ := worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), SilentSince: old.Add(time.Minute)}); got != resultDropped {
 		t.Fatalf("second enqueue = %q, want dropped", got)
 	}
 }
@@ -170,7 +288,7 @@ func TestWorkerPoolProcessesConcurrently(t *testing.T) {
 	}), &metricsSpy{stale: make(chan string, workerCount)}, workerCount, workerCount, &manualTicker{ticks: make(chan time.Time)})
 	worker.Start(context.Background())
 	for range workerCount {
-		worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}, trace.SpanContext{})
+		worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()})
 	}
 	for range workerCount {
 		<-started
@@ -195,8 +313,8 @@ func TestPushErrorDoesNotStopWorker(t *testing.T) {
 		return nil
 	}), &metricsSpy{stale: make(chan string, 2)}, 1, 2, &manualTicker{ticks: make(chan time.Time)})
 	worker.Start(context.Background())
-	worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New()}, trace.SpanContext{})
-	worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New()}, trace.SpanContext{})
+	worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New()})
+	worker.enqueue(context.Background(), model.StaleTrip{ID: uuid.New()})
 	if got := <-called; got != 1 {
 		t.Fatalf("first call = %d", got)
 	}
@@ -305,9 +423,9 @@ func TestPriorityQueueProcessesOldestFirst(t *testing.T) {
 		processed <- tripID
 		return nil
 	}), &metricsSpy{}, 1, 3, &manualTicker{ticks: make(chan time.Time)})
-	worker.enqueue(context.Background(), middle, trace.SpanContext{})
-	worker.enqueue(context.Background(), fresh, trace.SpanContext{})
-	worker.enqueue(context.Background(), old, trace.SpanContext{})
+	worker.enqueue(context.Background(), middle)
+	worker.enqueue(context.Background(), fresh)
+	worker.enqueue(context.Background(), old)
 	worker.Start(context.Background())
 
 	for index, want := range []uuid.UUID{old.ID, middle.ID, fresh.ID} {
@@ -326,16 +444,16 @@ func TestPriorityQueueEvictsFreshest(t *testing.T) {
 	newest := model.StaleTrip{ID: uuid.New(), SilentSince: now}
 	worker := testWorker(staticRepository{}, pushFunc(func(context.Context, uuid.UUID, uuid.UUID) error { return nil }), &metricsSpy{}, 0, 2, &manualTicker{ticks: make(chan time.Time)})
 
-	worker.enqueue(context.Background(), middle, trace.SpanContext{})
-	worker.enqueue(context.Background(), fresh, trace.SpanContext{})
-	result, displaced := worker.enqueue(context.Background(), old, trace.SpanContext{})
+	worker.enqueue(context.Background(), middle)
+	worker.enqueue(context.Background(), fresh)
+	result, displaced := worker.enqueue(context.Background(), old)
 	if result != resultQueued || displaced == nil || displaced.ID != fresh.ID {
 		t.Fatalf("old enqueue = (%q, %#v), want queued and fresh displaced", result, displaced)
 	}
 	if _, exists := worker.pending[fresh.ID]; exists {
 		t.Fatal("fresh trip is still pending after displacement")
 	}
-	if result, displaced = worker.enqueue(context.Background(), newest, trace.SpanContext{}); result != resultDropped || displaced != nil {
+	if result, displaced = worker.enqueue(context.Background(), newest); result != resultDropped || displaced != nil {
 		t.Fatalf("newest enqueue = (%q, %#v), want dropped", result, displaced)
 	}
 }

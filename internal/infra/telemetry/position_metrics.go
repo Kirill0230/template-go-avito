@@ -81,6 +81,10 @@ func (m *PositionMetrics) PositionRequest(ctx context.Context, result string, du
 	m.requestDuration.Record(ctx, duration.Seconds(), attributes)
 }
 
+func (m *PositionMetrics) PositionRequestCancelled(ctx context.Context) {
+	m.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "cancelled")))
+}
+
 func (m *PositionMetrics) PositionSaved(ctx context.Context) {
 	m.saved.Add(ctx, 1)
 }

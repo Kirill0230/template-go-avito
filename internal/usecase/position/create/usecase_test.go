@@ -46,7 +46,7 @@ func TestCreatePositionCommitsAndCancelsPendingTask(t *testing.T) {
 	trips.EXPECT().GetForUpdate(gomock.Any(), position.TripID).Return(activeTrip(position.TripID, now.Add(-time.Hour)), nil)
 	positions.EXPECT().Save(gomock.Any(), position).Return(&saved, nil)
 	trips.EXPECT().UpdateLastPositionAt(gomock.Any(), position.TripID, position.RecordedAt).Return(nil)
-	pending.EXPECT().Cancel(position.TripID)
+	pending.EXPECT().Cancel(gomock.Any(), position.TripID)
 	metrics.EXPECT().PositionSaved(gomock.Any())
 
 	service := positioncreate.NewService(trips, positions, tx, pending, metrics, func() time.Time { return now })

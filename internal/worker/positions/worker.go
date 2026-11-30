@@ -20,6 +20,7 @@ const (
 	resultDropped   = "dropped"
 	resultSuccess   = "success"
 	resultError     = "error"
+	resultCancelled = "cancelled"
 )
 
 type task struct {
@@ -53,6 +54,10 @@ type Worker struct {
 	cond    *sync.Cond
 	pending map[uuid.UUID]pendingTask
 	next    uint64
+
+	scanGeneration uint64
+	activeScan     uint64
+	cancelled      map[uuid.UUID]uint64
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -100,8 +105,9 @@ func newWithTickerFactory(
 		checkInterval: checkInterval, staleAfter: staleAfter,
 		requestTimeout: requestTimeout, workerCount: workerCount,
 		batchSize: batchSize, tickers: tickers, queueCapacity: queueSize,
-		pending:  make(map[uuid.UUID]pendingTask),
-		scanDone: make(chan struct{}), workDone: make(chan struct{}),
+		pending:   make(map[uuid.UUID]pendingTask),
+		cancelled: make(map[uuid.UUID]uint64),
+		scanDone:  make(chan struct{}), workDone: make(chan struct{}),
 	}
 	worker.cond = sync.NewCond(&worker.mu)
 	return worker
@@ -148,19 +154,21 @@ func (w *Worker) Stop(ctx context.Context) error {
 	}
 }
 
-func (w *Worker) Cancel(tripID uuid.UUID) {
+func (w *Worker) Cancel(ctx context.Context, tripID uuid.UUID) {
 	w.mu.Lock()
+	if w.activeScan != 0 {
+		w.cancelled[tripID] = w.activeScan
+	}
 	pending, exists := w.pending[tripID]
 	removed := exists && pending.item != nil
 	if removed {
 		w.queue.remove(pending.item.index)
-	}
-	if exists {
 		delete(w.pending, tripID)
+		w.metrics.QueueChanged(ctx, -1)
 	}
 	w.mu.Unlock()
 	if removed {
-		w.metrics.QueueChanged(context.Background(), -1)
+		w.metrics.PositionRequestCancelled(ctx)
 	}
 }
 
@@ -185,6 +193,8 @@ func (w *Worker) scan(ctx context.Context) {
 
 	var rowsRead int64
 	defer func() { w.metrics.RowsRead(ctx, rowsRead) }()
+	generation := w.beginScan()
+	defer w.endScan(generation)
 
 	var cursor *model.StaleTripCursor
 	for {
@@ -196,7 +206,12 @@ func (w *Worker) scan(ctx context.Context) {
 		rowsRead += int64(len(trips))
 
 		for _, trip := range trips {
-			result, displaced := w.enqueue(ctx, trip, span.SpanContext())
+			result, displaced, cancelled := w.enqueueFromScan(
+				ctx, trip, span.SpanContext(), generation,
+			)
+			if cancelled {
+				continue
+			}
 			w.metrics.StaleCheck(ctx, result)
 			if displaced != nil {
 				w.metrics.StaleCheck(ctx, resultDropped)
@@ -217,6 +232,27 @@ func (w *Worker) scan(ctx context.Context) {
 	}
 }
 
+func (w *Worker) beginScan() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.scanGeneration++
+	w.activeScan = w.scanGeneration
+	return w.activeScan
+}
+
+func (w *Worker) endScan(generation uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeScan == generation {
+		w.activeScan = 0
+	}
+	for tripID, cancelledGeneration := range w.cancelled {
+		if cancelledGeneration == generation {
+			delete(w.cancelled, tripID)
+		}
+	}
+}
+
 func (w *Worker) logDropped(ctx context.Context, tripID uuid.UUID) {
 	w.logger.WarnContext(ctx, "position request queue is full", slog.String("trip_id", tripID.String()))
 }
@@ -224,13 +260,26 @@ func (w *Worker) logDropped(ctx context.Context, tripID uuid.UUID) {
 func (w *Worker) enqueue(
 	ctx context.Context,
 	staleTrip model.StaleTrip,
-	scanSpan trace.SpanContext,
 ) (string, *model.StaleTrip) {
+	result, displaced, _ := w.enqueueFromScan(ctx, staleTrip, trace.SpanContext{}, 0)
+	return result, displaced
+}
+
+func (w *Worker) enqueueFromScan(
+	ctx context.Context,
+	staleTrip model.StaleTrip,
+	scanSpan trace.SpanContext,
+	generation uint64,
+) (string, *model.StaleTrip, bool) {
 	w.mu.Lock()
+	if generation != 0 && w.cancelled[staleTrip.ID] == generation {
+		w.mu.Unlock()
+		return "", nil, true
+	}
 
 	if _, exists := w.pending[staleTrip.ID]; exists {
 		w.mu.Unlock()
-		return resultDuplicate, nil
+		return resultDuplicate, nil, false
 	}
 
 	w.next++
@@ -239,16 +288,16 @@ func (w *Worker) enqueue(
 		heap.Push(&w.queue, queuedTask)
 		w.pending[staleTrip.ID] = pendingTask{token: queuedTask.token, item: queuedTask}
 		w.cond.Signal()
-		w.mu.Unlock()
 		w.metrics.QueueChanged(ctx, 1)
-		return resultQueued, nil
+		w.mu.Unlock()
+		return resultQueued, nil, false
 	}
 
 	freshestIndex := w.queue.freshestIndex()
 	freshest := w.queue[freshestIndex]
 	if !taskOlder(queuedTask, freshest) {
 		w.mu.Unlock()
-		return resultDropped, nil
+		return resultDropped, nil, false
 	}
 
 	displaced := w.queue.remove(freshestIndex)
@@ -257,7 +306,7 @@ func (w *Worker) enqueue(
 	w.pending[staleTrip.ID] = pendingTask{token: queuedTask.token, item: queuedTask}
 	w.cond.Signal()
 	w.mu.Unlock()
-	return resultQueued, &displaced.trip
+	return resultQueued, &displaced.trip, false
 }
 
 func (w *Worker) runWorker(ctx context.Context) {
@@ -281,14 +330,18 @@ func (w *Worker) dequeue(ctx context.Context) (task, bool) {
 		w.mu.Unlock()
 		return task{}, false
 	}
+	if ctx.Err() != nil {
+		w.mu.Unlock()
+		return task{}, false
+	}
 	item := heap.Pop(&w.queue).(*task)
 	pending := w.pending[item.trip.ID]
 	if pending.token == item.token {
 		pending.item = nil
 		w.pending[item.trip.ID] = pending
 	}
-	w.mu.Unlock()
 	w.metrics.QueueChanged(ctx, -1)
+	w.mu.Unlock()
 	return *item, true
 }
 

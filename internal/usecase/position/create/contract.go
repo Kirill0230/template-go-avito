@@ -24,7 +24,7 @@ type txManager interface {
 }
 
 type pendingCanceler interface {
-	Cancel(tripID uuid.UUID)
+	Cancel(ctx context.Context, tripID uuid.UUID)
 }
 
 type positionMetrics interface {

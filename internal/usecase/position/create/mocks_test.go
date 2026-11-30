@@ -174,15 +174,15 @@ func (m *MockpendingCanceler) EXPECT() *MockpendingCancelerMockRecorder {
 }
 
 // Cancel mocks base method.
-func (m *MockpendingCanceler) Cancel(tripID uuid.UUID) {
+func (m *MockpendingCanceler) Cancel(ctx context.Context, tripID uuid.UUID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Cancel", tripID)
+	m.ctrl.Call(m, "Cancel", ctx, tripID)
 }
 
 // Cancel indicates an expected call of Cancel.
-func (mr *MockpendingCancelerMockRecorder) Cancel(tripID any) *gomock.Call {
+func (mr *MockpendingCancelerMockRecorder) Cancel(ctx, tripID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockpendingCanceler)(nil).Cancel), tripID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockpendingCanceler)(nil).Cancel), ctx, tripID)
 }
 
 // MockpositionMetrics is a mock of positionMetrics interface.

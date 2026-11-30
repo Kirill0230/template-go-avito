@@ -27,6 +27,7 @@ type workerMetrics interface {
 	QueueChanged(ctx context.Context, delta int64)
 	ActiveWorkersChanged(ctx context.Context, delta int64)
 	PositionRequest(ctx context.Context, result string, duration time.Duration)
+	PositionRequestCancelled(ctx context.Context)
 	RowsRead(ctx context.Context, rows int64)
 }
 
