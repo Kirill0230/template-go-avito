@@ -36,6 +36,14 @@ func NewService(
 }
 
 func (s *Service) CreateTrip(ctx context.Context, modelTrip model.Trip, idempotencyKey *uuid.UUID) (*model.Trip, bool, error) {
+	result, created, err := s.createTrip(ctx, modelTrip, idempotencyKey)
+	if err == nil && created {
+		s.metrics.TripCreated(ctx)
+	}
+	return result, created, err
+}
+
+func (s *Service) createTrip(ctx context.Context, modelTrip model.Trip, idempotencyKey *uuid.UUID) (*model.Trip, bool, error) {
 	newTripID := uuid.New()
 	now := time.Now()
 
@@ -106,10 +114,6 @@ func (s *Service) CreateTrip(ctx context.Context, modelTrip model.Trip, idempote
 	})
 	if err != nil {
 		return nil, false, err
-	}
-
-	if created {
-		s.metrics.TripCreated(ctx)
 	}
 
 	return resultTrip, created, nil

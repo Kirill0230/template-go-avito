@@ -2,9 +2,9 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -12,6 +12,8 @@ import (
 
 type Config struct {
 	HTTP      HTTPConfig
+	GRPCAddr  string
+	Broker    BrokerConfig
 	Positions PositionsConfig
 	Push      PushConfig
 	LogLevel  string
@@ -24,6 +26,16 @@ type Config struct {
 	DatabaseQueryTimeout    time.Duration
 }
 
+type BrokerConfig struct {
+	RequestTimeout time.Duration
+	CommandTimeout time.Duration
+	Brokers        []string
+	EventsTopic    string
+	CommandsTopic  string
+	DLQTopic       string
+	Group          string
+}
+
 type PositionsConfig struct {
 	CheckInterval time.Duration
 	StaleAfter    time.Duration
@@ -33,7 +45,7 @@ type PositionsConfig struct {
 }
 
 type PushConfig struct {
-	HTTPURL        string
+	GRPCAddr       string
 	RequestTimeout time.Duration
 }
 
@@ -154,13 +166,8 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.Push.HTTPURL, err = requireString("PUSH_HTTP_URL")
-	if err != nil {
+	if err = loadMessaging(&cfg); err != nil {
 		return Config{}, err
-	}
-	pushURL, err := url.ParseRequestURI(cfg.Push.HTTPURL)
-	if err != nil || pushURL.Scheme == "" || pushURL.Host == "" {
-		return Config{}, fmt.Errorf("PUSH_HTTP_URL must be a valid absolute URL")
 	}
 
 	cfg.Push.RequestTimeout, err = requireDuration("PUSH_REQUEST_TIMEOUT")
@@ -169,6 +176,45 @@ func Load() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func loadMessaging(cfg *Config) error {
+	var brokers string
+	for _, entry := range []struct {
+		key   string
+		value *string
+	}{
+		{"GRPC_ADDR", &cfg.GRPCAddr},
+		{"PUSH_GRPC_ADDR", &cfg.Push.GRPCAddr},
+		{"BROKER_BROKERS", &brokers},
+		{"TRIP_EVENTS_TOPIC", &cfg.Broker.EventsTopic},
+		{"TRIP_COMMANDS_TOPIC", &cfg.Broker.CommandsTopic},
+		{"TRIP_COMMANDS_DLQ_TOPIC", &cfg.Broker.DLQTopic},
+		{"CONSUMER_GROUP", &cfg.Broker.Group},
+	} {
+		value, err := requireString(entry.key)
+		if err != nil {
+			return err
+		}
+		*entry.value = value
+	}
+	for broker := range strings.SplitSeq(brokers, ",") {
+		if strings.TrimSpace(broker) == "" {
+			return fmt.Errorf("BROKER_BROKERS contains an empty address")
+		}
+		cfg.Broker.Brokers = append(cfg.Broker.Brokers, strings.TrimSpace(broker))
+	}
+	var err error
+	cfg.Broker.RequestTimeout, err = requireDuration("BROKER_REQUEST_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	cfg.Broker.CommandTimeout, err = requireDuration("TRIP_COMMAND_TIMEOUT")
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func requireString(key string) (string, error) {
