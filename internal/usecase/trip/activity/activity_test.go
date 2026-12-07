@@ -6,37 +6,24 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
 
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
-type store struct {
-	status    model.Status
-	published int
-}
-
-func (*store) Create(_ context.Context, position model.TripPosition) (*model.TripPosition, error) {
-	return &position, nil
-}
-
-func (s *store) FinishTrip(_ context.Context, id uuid.UUID) (*model.Trip, error) {
-	s.status = model.Completed
-	return &model.Trip{Id: id, Status: s.status}, nil
-}
-
-func (s *store) GetTrip(_ context.Context, id uuid.UUID) (*model.Trip, error) {
-	return &model.Trip{Id: id, Status: s.status}, nil
-}
-
-func (s *store) PublishCompleted(context.Context, model.Trip) {
-	s.published++
-}
-
 func TestSubscriptions(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	backend := &store{status: model.Active}
-	service := New(backend, backend, backend, backend)
+	ctrl := gomock.NewController(t)
+	creator, finisher := NewMockpositionCreator(ctrl), NewMocktripFinisher(ctrl)
+	getter, publisher := NewMocktripGetter(ctrl), NewMockcompletedPublisher(ctrl)
+	service := New(creator, finisher, getter, publisher)
 	id := uuid.New()
+	getter.EXPECT().GetTrip(gomock.Any(), id).Return(&model.Trip{Id: id, Status: model.Active}, nil).Times(2)
+	creator.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, position model.TripPosition) (*model.TripPosition, error) {
+			return &position, nil
+		},
+	).Times(positionBuffer + 1)
 	slow := subscribe(t, service, id)
 	fast := subscribe(t, service, id)
 
@@ -59,14 +46,15 @@ func TestSubscriptions(t *testing.T) {
 	default:
 		t.Fatal("slow subscriber still registered")
 	}
+	completed := model.Trip{Id: id, Status: model.Completed}
+	finisher.EXPECT().FinishTrip(gomock.Any(), id).Return(&completed, nil)
+	publisher.EXPECT().PublishCompleted(gomock.Any(), completed)
 	if _, err := service.FinishTrip(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
 	assertClosed(t, fast.Positions())
+	getter.EXPECT().GetTrip(gomock.Any(), id).Return(&completed, nil)
 	assertClosed(t, subscribe(t, service, id).Positions())
-	if backend.published != 1 {
-		t.Fatalf("published %d events", backend.published)
-	}
 }
 
 func subscribe(t *testing.T, service *Service, id uuid.UUID) *Subscription {

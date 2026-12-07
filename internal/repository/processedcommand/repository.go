@@ -21,8 +21,6 @@ func New(pool *pgxpool.Pool, timeout time.Duration) *Repository {
 	return &Repository{pool: pool, timeout: timeout}
 }
 
-// AlreadyProcessed locks the command ID until the surrounding transaction ends.
-// The lookup must run in a separate statement so it sees a previous holder's commit.
 func (r *Repository) AlreadyProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()

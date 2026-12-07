@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -13,11 +12,7 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
-type Service interface {
-	List(context.Context, uuid.UUID) ([]model.TripPosition, error)
-}
-
-func Handle(ctx context.Context, svc Service, request *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error) {
+func Handle(ctx context.Context, svc service, request *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error) {
 	id, err := transport.ParseID(request.GetTripId(), "trip_id")
 	if err != nil {
 		return nil, err

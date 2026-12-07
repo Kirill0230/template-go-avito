@@ -11,22 +11,6 @@ import (
 
 const positionBuffer = 32
 
-type positionCreator interface {
-	Create(context.Context, model.TripPosition) (*model.TripPosition, error)
-}
-
-type tripFinisher interface {
-	FinishTrip(context.Context, uuid.UUID) (*model.Trip, error)
-}
-
-type tripGetter interface {
-	GetTrip(context.Context, uuid.UUID) (*model.Trip, error)
-}
-
-type completedPublisher interface {
-	PublishCompleted(context.Context, model.Trip)
-}
-
 type Subscription struct {
 	positions chan model.TripPosition
 	overflow  chan struct{}

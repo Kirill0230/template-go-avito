@@ -19,7 +19,6 @@ import (
 
 	tripv1 "github.com/Kirill0230/template-go-avito/internal/generated/trip/v1"
 	"github.com/Kirill0230/template-go-avito/internal/infra/rpc"
-	"github.com/Kirill0230/template-go-avito/internal/infra/telemetry"
 )
 
 func New(service tripv1.TripServiceServer, logger *slog.Logger, duration rpc.Duration) (*grpc.Server, *health.Server) {
@@ -67,20 +66,19 @@ func (m middleware) invoke(ctx context.Context, method string, next func(context
 	ctx = otel.GetTextMapPropagator().Extract(ctx, rpc.MetadataCarrier(md))
 	ctx, span := otel.Tracer("tripgo/grpc").Start(ctx, method, trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
-	logger := telemetry.WithTrace(ctx, m.logger)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			logger.ErrorContext(ctx, "panic in gRPC handler", "method", method, "panic", recovered, "stack", string(debug.Stack()))
+			m.logger.ErrorContext(ctx, "panic in gRPC handler", "method", method, "panic", recovered, "stack", string(debug.Stack()))
 			err = status.Error(codes.Internal, "internal server error")
 		} else if status.Code(err) == codes.Internal {
-			logger.ErrorContext(ctx, "gRPC handler failed", "method", method, "error", err)
+			m.logger.ErrorContext(ctx, "gRPC handler failed", "method", method, "error", err)
 		}
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(otelcodes.Error, status.Code(err).String())
 		}
 		m.duration.Record(ctx, method, start, err)
-		logger.InfoContext(ctx, "gRPC request", "method", method, "grpc_code", status.Code(err).String(), "duration", time.Since(start))
+		m.logger.InfoContext(ctx, "gRPC request", "method", method, "grpc_code", status.Code(err).String(), "duration", time.Since(start))
 	}()
 	return next(ctx)
 }

@@ -26,8 +26,6 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type PushServiceClient interface {
-	// Принимает команду на отправку push-уведомления.
-	// Реальная интеграция с APNs/FCM в учебный scope не входит.
 	SendPush(ctx context.Context, in *SendPushRequest, opts ...grpc.CallOption) (*SendPushResponse, error)
 }
 
@@ -53,8 +51,6 @@ func (c *pushServiceClient) SendPush(ctx context.Context, in *SendPushRequest, o
 // All implementations must embed UnimplementedPushServiceServer
 // for forward compatibility.
 type PushServiceServer interface {
-	// Принимает команду на отправку push-уведомления.
-	// Реальная интеграция с APNs/FCM в учебный scope не входит.
 	SendPush(context.Context, *SendPushRequest) (*SendPushResponse, error)
 	mustEmbedUnimplementedPushServiceServer()
 }

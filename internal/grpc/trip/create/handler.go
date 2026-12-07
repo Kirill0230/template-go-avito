@@ -10,11 +10,7 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
-type Service interface {
-	CreateTrip(context.Context, model.Trip, *uuid.UUID) (*model.Trip, bool, error)
-}
-
-func Handle(ctx context.Context, svc Service, request *tripv1.CreateTripRequest) (*tripv1.Trip, error) {
+func Handle(ctx context.Context, svc service, request *tripv1.CreateTripRequest) (*tripv1.Trip, error) {
 	input, key, err := FromRequest(request)
 	if err != nil {
 		return nil, err

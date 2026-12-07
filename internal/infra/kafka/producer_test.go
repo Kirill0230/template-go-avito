@@ -11,19 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/mock/gomock"
 
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
-
-type fakeProducer struct {
-	record *kgo.Record
-	err    error
-}
-
-func (f *fakeProducer) ProduceSync(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
-	f.record = records[0]
-	return kgo.ProduceResults{{Record: f.record, Err: f.err}}
-}
 
 func testMetrics(t *testing.T) metrics {
 	t.Helper()
@@ -35,14 +26,20 @@ func testMetrics(t *testing.T) metrics {
 }
 
 func TestTripCompletedRecord(t *testing.T) {
-	fake := &fakeProducer{}
-	p := &Producer{client: fake, topic: "trip.events.v1", metrics: testMetrics(t), logger: slog.New(slog.DiscardHandler)}
+	writer := NewMockrecordProducer(gomock.NewController(t))
+	var record *kgo.Record
+	writer.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
+			record = records[0]
+			return kgo.ProduceResults{{Record: record}}
+		},
+	)
+	p := &Producer{timeout: time.Second, client: writer, topic: "trip.events.v1", metrics: testMetrics(t), logger: slog.New(slog.DiscardHandler)}
 	start := time.Now().Add(-time.Hour)
 	end := time.Now()
 	trip := model.Trip{Id: uuid.New(), DriverId: uuid.New(), UserId: uuid.New(), Price: 1450, StartedAt: &start, FinishedAt: &end}
 	p.PublishCompleted(t.Context(), trip)
 
-	record := fake.record
 	if record == nil {
 		t.Fatal("event was not published")
 	}
@@ -63,30 +60,32 @@ func TestTripCompletedRecord(t *testing.T) {
 	}
 }
 
-type badCommand struct{}
-
-func (badCommand) Handle(context.Context, []byte) (bool, error) {
-	return false, errors.New("invalid data")
-}
-
 func TestDLQPreservesRecordAndRequiresAcknowledgement(t *testing.T) {
-	writer := &fakeProducer{err: errors.New("broker unavailable")}
+	ctrl := gomock.NewController(t)
+	writer, handler := NewMockrecordProducer(ctrl), NewMockcommandHandler(ctrl)
 	consumer := &Consumer{
-		writer: writer, handler: badCommand{}, dlq: "trip.commands.v1.dlq",
+		requestTimeout: time.Second, commandTimeout: time.Second, writer: writer, handler: handler, dlq: "trip.commands.v1.dlq",
 		metrics: testMetrics(t), logger: slog.New(slog.DiscardHandler),
 	}
 	original := &kgo.Record{
 		Topic: "trip.commands.v1", Partition: 2, Offset: 18,
 		Key: []byte("driver"), Value: []byte("{"), Headers: []kgo.RecordHeader{header("custom", "original")},
 	}
+	handler.EXPECT().Handle(gomock.Any(), original.Value).Return(false, errors.New("invalid data")).Times(2)
+	writer.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).Return(kgo.ProduceResults{{Err: errors.New("broker unavailable")}})
 	if consumer.processRecord(t.Context(), original) {
 		t.Fatal("message was acknowledged despite failed DLQ write")
 	}
-	writer.err = nil
+	var record *kgo.Record
+	writer.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
+			record = records[0]
+			return kgo.ProduceResults{{Record: record}}
+		},
+	)
 	if !consumer.processRecord(t.Context(), original) {
 		t.Fatal("message was not acknowledged after DLQ write")
 	}
-	record := writer.record
 	if record.Topic != consumer.dlq || string(record.Key) != string(original.Key) || string(record.Value) != string(original.Value) {
 		t.Fatalf("DLQ record changed original payload: %+v", record)
 	}

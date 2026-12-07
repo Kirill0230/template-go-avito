@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc"
@@ -57,6 +58,7 @@ type Container struct {
 	pool           *pgxpool.Pool
 	tracerProvider *sdktrace.TracerProvider
 	meterProvider  *sdkmetric.MeterProvider
+	activeTrips    metric.Registration
 	positionWorker *positionworker.Worker
 	pushGateway    *pushgateway.Gateway
 	broker         *kafka.Clients
@@ -142,6 +144,15 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 	}()
 
 	tripRepo := triprepository.NewTripRepository(pool, cfg.DatabaseQueryTimeout)
+	activeTrips, err := telemetry.ObserveActiveTrips(meter, tripRepo.CountActive)
+	if err != nil {
+		return nil, fmt.Errorf("register active trips gauge: %w", err)
+	}
+	defer func() {
+		if startupErr != nil {
+			_ = activeTrips.Unregister()
+		}
+	}()
 	positionRepo := positionrepository.NewRepository(pool, cfg.DatabaseQueryTimeout)
 
 	tripStatusHistoryRepo := statushistory.NewTripStatusHistoryRepository(pool, cfg.DatabaseQueryTimeout)
@@ -164,7 +175,7 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 	if err != nil {
 		return nil, err
 	}
-	pushGateway, err := pushgateway.NewGateway(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, clientDuration, logger)
+	pushGateway, err := pushgateway.NewGateway(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, clientDuration)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +239,7 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 		pool:           pool,
 		tracerProvider: tracerProvider,
 		meterProvider:  meterProvider,
+		activeTrips:    activeTrips,
 		positionWorker: positionWorker,
 		pushGateway:    pushGateway,
 		GRPC:           grpcServer,
@@ -248,12 +260,14 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	<-c.consumerDone
 	brokerErr := c.broker.Close(ctx)
 	pushErr := c.pushGateway.Close()
+	gaugeErr := c.activeTrips.Unregister()
 	c.pool.Close()
 
 	return errors.Join(
 		workerErr,
 		brokerErr,
 		pushErr,
+		gaugeErr,
 		c.meterProvider.Shutdown(ctx),
 		c.tracerProvider.Shutdown(ctx),
 	)

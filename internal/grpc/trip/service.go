@@ -12,22 +12,16 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/grpc/trip/watchpositions"
 )
 
-type tripActivity interface {
-	finish.Service
-	addposition.Service
-	watchpositions.Service
-}
-
 type Service struct {
 	tripv1.UnimplementedTripServiceServer
-	create   create.Service
-	get      get.Service
+	create   tripCreator
+	get      tripGetter
 	activity tripActivity
-	list     listpositions.Service
+	list     positionLister
 	shutdown context.Context
 }
 
-func NewService(shutdown context.Context, create create.Service, get get.Service, current tripActivity, list listpositions.Service) *Service {
+func NewService(shutdown context.Context, create tripCreator, get tripGetter, current tripActivity, list positionLister) *Service {
 	return &Service{shutdown: shutdown, create: create, get: get, activity: current, list: list}
 }
 

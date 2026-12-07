@@ -20,7 +20,6 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/config"
 	"github.com/Kirill0230/template-go-avito/internal/consumer/tripcommands"
 	domain "github.com/Kirill0230/template-go-avito/internal/domain/trip"
-	"github.com/Kirill0230/template-go-avito/internal/infra/telemetry"
 )
 
 const (
@@ -31,20 +30,19 @@ const (
 	lagInterval      = 5 * time.Second
 )
 
-type commandHandler interface {
-	Handle(context.Context, []byte) (bool, error)
-}
-
 type Consumer struct {
-	reader  *kgo.Client
-	writer  recordProducer
-	admin   *kadm.Client
-	handler commandHandler
-	logger  *slog.Logger
-	metrics metrics
-	topic   string
-	dlq     string
-	group   string
+	requestTimeout time.Duration
+	commandTimeout time.Duration
+	rebalance      <-chan struct{}
+	reader         *kgo.Client
+	writer         recordProducer
+	admin          *kadm.Client
+	handler        commandHandler
+	logger         *slog.Logger
+	metrics        metrics
+	topic          string
+	dlq            string
+	group          string
 }
 
 type Clients struct {
@@ -58,13 +56,20 @@ func New(cfg config.BrokerConfig, handler commandHandler, meter metric.Meter, lo
 	if err != nil {
 		return nil, err
 	}
-	writer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordDeliveryTimeout(brokerTimeout))
+	writer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordDeliveryTimeout(cfg.RequestTimeout))
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
+	rebalance := make(chan struct{}, 1)
 	reader, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...), kgo.ConsumerGroup(cfg.Group), kgo.ConsumeTopics(cfg.CommandsTopic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsCallbackBlocked(func(context.Context, *kgo.Client) {
+			select {
+			case rebalance <- struct{}{}:
+			default:
+			}
+		}),
 	)
 	if err != nil {
 		writer.Close()
@@ -72,9 +77,9 @@ func New(cfg config.BrokerConfig, handler commandHandler, meter metric.Meter, lo
 	}
 	return &Clients{
 		writer:   writer,
-		Producer: &Producer{client: writer, topic: cfg.EventsTopic, metrics: m, logger: logger},
+		Producer: &Producer{client: writer, topic: cfg.EventsTopic, timeout: cfg.RequestTimeout, metrics: m, logger: logger},
 		Consumer: &Consumer{
-			reader: reader, writer: writer, admin: kadm.NewClient(writer), handler: handler,
+			reader: reader, requestTimeout: cfg.RequestTimeout, commandTimeout: cfg.CommandTimeout, rebalance: rebalance, writer: writer, admin: kadm.NewClient(writer), handler: handler,
 			logger: logger, metrics: m, topic: cfg.CommandsTopic, dlq: cfg.DLQTopic, group: cfg.Group,
 		},
 	}, nil
@@ -91,8 +96,6 @@ func (c *Clients) Close(ctx context.Context) error {
 	return nil
 }
 
-// Run stops fetching on cancellation. In-flight records and offset commits
-// use their own deadlines so they can finish during shutdown.
 func (c *Consumer) Run(ctx, drainCtx context.Context) {
 	lagCtx, stopLag := context.WithCancel(ctx)
 	var lag sync.WaitGroup
@@ -102,26 +105,7 @@ func (c *Consumer) Run(ctx, drainCtx context.Context) {
 		lag.Wait()
 	}()
 
-	for ctx.Err() == nil {
-		records := c.reader.PollRecords(ctx, pollLimit)
-		if records.IsClientClosed() {
-			return
-		}
-		for _, fetchErr := range records.Errors() {
-			if ctx.Err() == nil {
-				c.logger.WarnContext(ctx, "Kafka fetch failed", "topic", fetchErr.Topic, "partition", fetchErr.Partition, "error", fetchErr.Err)
-			}
-		}
-
-		failed := c.processBatch(ctx, drainCtx, records)
-		c.reader.AllowRebalance()
-		if failed {
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-			}
-		}
-	}
+	c.consume(ctx, drainCtx)
 }
 
 type partitionProgress struct {
@@ -130,25 +114,141 @@ type partitionProgress struct {
 	pending *kgo.Record
 }
 
-func (c *Consumer) processBatch(ctx, drainCtx context.Context, fetches kgo.Fetches) bool {
-	batches := make(map[int32][]*kgo.Record)
-	fetches.EachRecord(func(record *kgo.Record) {
-		batches[record.Partition] = append(batches[record.Partition], record)
-	})
+type partitionLoop struct {
+	consumer *Consumer
+	waiting  map[int32][]*kgo.Record
+	delayed  map[int32]time.Time
+	done     chan partitionProgress
+	running  int
+}
 
-	var workers sync.WaitGroup
-	slots := make(chan struct{}, partitionWorkers)
-	progress := make(chan partitionProgress, len(batches))
-	for _, batch := range batches {
-		slots <- struct{}{}
-		workers.Go(func() {
-			defer func() { <-slots }()
-			progress <- c.processPartition(ctx, drainCtx, batch)
-		})
+func (c *Consumer) consume(ctx, drainCtx context.Context) {
+	for ctx.Err() == nil && c.runAssignment(ctx, drainCtx) {
 	}
-	workers.Wait()
-	close(progress)
-	return c.commitBatch(drainCtx, progress)
+}
+
+func (c *Consumer) runAssignment(ctx, drainCtx context.Context) bool {
+	loop := partitionLoop{
+		consumer: c,
+		waiting:  make(map[int32][]*kgo.Record),
+		delayed:  make(map[int32]time.Time),
+		done:     make(chan partitionProgress, partitionWorkers),
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		loop.flush(drainCtx)
+	}()
+
+	for ctx.Err() == nil {
+		select {
+		case result := <-loop.done:
+			loop.complete(drainCtx, result)
+		case <-c.rebalance:
+			return true
+		default:
+			loop.resumeReady()
+			loop.start(workCtx, drainCtx)
+			if loop.running == 0 && len(loop.delayed) == 0 {
+				c.reader.AllowRebalance()
+			}
+			if !loop.poll(ctx) {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func (l *partitionLoop) poll(ctx context.Context) bool {
+	pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	fetches := l.consumer.reader.PollRecords(pollCtx, pollLimit)
+	if fetches.IsClientClosed() {
+		return false
+	}
+	for _, fetchErr := range fetches.Errors() {
+		if ctx.Err() == nil && !errors.Is(fetchErr.Err, context.DeadlineExceeded) {
+			l.consumer.logger.WarnContext(ctx, "Kafka fetch failed", "topic", fetchErr.Topic, "partition", fetchErr.Partition, "error", fetchErr.Err)
+		}
+	}
+	fetches.EachRecord(func(record *kgo.Record) {
+		l.waiting[record.Partition] = append(l.waiting[record.Partition], record)
+	})
+	if len(l.waiting) > 0 {
+		partitions := make([]int32, 0, len(l.waiting))
+		for partition := range l.waiting {
+			partitions = append(partitions, partition)
+		}
+		l.consumer.reader.PauseFetchPartitions(map[string][]int32{l.consumer.topic: partitions})
+	}
+	return true
+}
+
+func (l *partitionLoop) start(ctx, drainCtx context.Context) {
+	for partition, batch := range l.waiting {
+		if l.running >= partitionWorkers {
+			break
+		}
+		delete(l.waiting, partition)
+		l.running++
+		go func() { l.done <- l.consumer.processPartition(ctx, drainCtx, batch) }()
+	}
+}
+
+func (l *partitionLoop) complete(ctx context.Context, result partitionProgress) {
+	l.running--
+	restart := result.pending
+	if result.success != nil {
+		commitCtx, cancel := context.WithTimeout(ctx, l.consumer.requestTimeout)
+		defer cancel()
+		if err := l.consumer.reader.CommitRecords(commitCtx, result.success); err != nil {
+			l.consumer.logger.ErrorContext(ctx, "Kafka offset commit failed", "partition", result.first.Partition, "error", err)
+			restart = result.first
+		}
+	}
+	if restart != nil {
+		l.rewind(restart)
+		l.delayed[restart.Partition] = time.Now().Add(time.Second)
+		return
+	}
+	l.resume(result.first.Partition)
+}
+
+func (l *partitionLoop) rewind(record *kgo.Record) {
+	l.consumer.reader.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		l.consumer.topic: {record.Partition: offsetOf(record)},
+	})
+}
+
+func (l *partitionLoop) resume(partition int32) {
+	l.consumer.reader.ResumeFetchPartitions(map[string][]int32{l.consumer.topic: {partition}})
+}
+
+func (l *partitionLoop) resumeReady() {
+	now := time.Now()
+	for partition, at := range l.delayed {
+		if !now.Before(at) {
+			delete(l.delayed, partition)
+			l.resume(partition)
+		}
+	}
+}
+
+func (l *partitionLoop) flush(ctx context.Context) {
+	for l.running > 0 {
+		l.complete(ctx, <-l.done)
+	}
+	for partition, batch := range l.waiting {
+		l.rewind(batch[0])
+		l.resume(partition)
+		delete(l.waiting, partition)
+	}
+	for partition := range l.delayed {
+		l.resume(partition)
+		delete(l.delayed, partition)
+	}
+	l.consumer.reader.AllowRebalance()
 }
 
 func (c *Consumer) processPartition(ctx, drainCtx context.Context, batch []*kgo.Record) partitionProgress {
@@ -161,37 +261,6 @@ func (c *Consumer) processPartition(ctx, drainCtx context.Context, batch []*kgo.
 		p.success = record
 	}
 	return p
-}
-
-func (c *Consumer) commitBatch(ctx context.Context, progress <-chan partitionProgress) bool {
-	var completed []*kgo.Record
-	restart := make(map[int32]kgo.EpochOffset)
-	uncommitted := make(map[int32]kgo.EpochOffset)
-	for partition := range progress {
-		if partition.success != nil {
-			completed = append(completed, partition.success)
-			uncommitted[partition.first.Partition] = offsetOf(partition.first)
-		}
-		if partition.pending != nil {
-			restart[partition.pending.Partition] = offsetOf(partition.pending)
-		}
-	}
-	if len(completed) > 0 {
-		commitCtx, cancel := context.WithTimeout(ctx, brokerTimeout)
-		defer cancel()
-		if err := c.reader.CommitRecords(commitCtx, completed...); err != nil {
-			telemetry.WithTrace(ctx, c.logger).ErrorContext(ctx, "Kafka offset commit failed", "error", err)
-			for partition, offset := range uncommitted {
-				restart[partition] = offset
-			}
-		}
-	}
-	if len(restart) == 0 {
-		return false
-	}
-	// Rewind before allowing a rebalance and never advance past a failed DLQ write.
-	c.reader.SetOffsets(map[string]map[int32]kgo.EpochOffset{c.topic: restart})
-	return true
 }
 
 func offsetOf(record *kgo.Record) kgo.EpochOffset {
@@ -207,7 +276,7 @@ func (c *Consumer) processRecord(ctx context.Context, record *kgo.Record) bool {
 	result, err := c.handle(ctx, record)
 	if err != nil {
 		span.RecordError(err)
-		telemetry.WithTrace(ctx, c.logger).ErrorContext(ctx, "write command to DLQ failed", "partition", record.Partition, "offset", record.Offset, "error", err)
+		c.logger.ErrorContext(ctx, "write command to DLQ failed", "partition", record.Partition, "offset", record.Offset, "error", err)
 		return false
 	}
 	c.metrics.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
@@ -215,7 +284,7 @@ func (c *Consumer) processRecord(ctx context.Context, record *kgo.Record) bool {
 }
 
 func (c *Consumer) handle(ctx context.Context, record *kgo.Record) (string, error) {
-	handleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	handleCtx, cancel := context.WithTimeout(ctx, c.commandTimeout)
 	defer cancel()
 	duplicate, err := c.handler.Handle(handleCtx, record.Value)
 	if err != nil {
@@ -228,11 +297,11 @@ func (c *Consumer) handle(ctx context.Context, record *kgo.Record) (string, erro
 }
 
 func (c *Consumer) deadLetter(ctx context.Context, record *kgo.Record, cause error) error {
-	ctx, cancel := context.WithTimeout(ctx, brokerTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 
 	reason := dlqReason(cause)
-	telemetry.WithTrace(ctx, c.logger).ErrorContext(ctx, "sending command to DLQ", "reason", reason, "error", cause,
+	c.logger.ErrorContext(ctx, "sending command to DLQ", "reason", reason, "error", cause,
 		"topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
 	dead := &kgo.Record{
 		Topic: c.dlq, Key: record.Key, Value: record.Value,
@@ -276,7 +345,7 @@ func (c *Consumer) reportLag(ctx context.Context) {
 }
 
 func (c *Consumer) measureLag(ctx context.Context) {
-	queryCtx, cancel := context.WithTimeout(ctx, brokerTimeout)
+	queryCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 	groups, err := c.admin.Lag(queryCtx, c.group)
 	if err != nil {

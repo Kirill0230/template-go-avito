@@ -3,7 +3,6 @@ package push_test
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -48,7 +47,7 @@ func servePush(t *testing.T, implementation stub, timeout time.Duration) *push.G
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := push.NewGateway(listener.Addr().String(), timeout, duration, slog.New(slog.DiscardHandler))
+	gateway, err := push.NewGateway(listener.Addr().String(), timeout, duration)
 	if err != nil {
 		t.Fatal(err)
 	}

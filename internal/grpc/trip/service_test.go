@@ -1,13 +1,13 @@
 package trip
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -18,37 +18,7 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/grpc/trip/create"
 	"github.com/Kirill0230/template-go-avito/internal/grpc/trip/transport"
 	"github.com/Kirill0230/template-go-avito/internal/model"
-	"github.com/Kirill0230/template-go-avito/internal/usecase/trip/activity"
 )
-
-type tripStub struct {
-	value model.Trip
-	err   error
-}
-
-func (s tripStub) CreateTrip(context.Context, model.Trip, *uuid.UUID) (*model.Trip, bool, error) {
-	return &s.value, true, s.err
-}
-
-func (s tripStub) GetTrip(context.Context, uuid.UUID) (*model.Trip, error) {
-	return &s.value, s.err
-}
-
-func (s tripStub) FinishTrip(context.Context, uuid.UUID) (*model.Trip, error) {
-	return &s.value, s.err
-}
-
-func (s tripStub) Create(_ context.Context, position model.TripPosition) (*model.TripPosition, error) {
-	return &position, s.err
-}
-
-func (s tripStub) List(context.Context, uuid.UUID) ([]model.TripPosition, error) {
-	return []model.TripPosition{{TripID: s.value.Id}}, s.err
-}
-
-func (tripStub) Subscribe(context.Context, uuid.UUID) (*activity.Subscription, func(), error) {
-	panic("unexpected Subscribe")
-}
 
 func TestUnaryMethods(t *testing.T) {
 	id := uuid.New()
@@ -83,11 +53,27 @@ func TestUnaryMethods(t *testing.T) {
 			{codes.Internal, errors.New("private database error")},
 		} {
 			t.Run(name+"/"+test.code.String(), func(t *testing.T) {
-				stub := tripStub{value: model.Trip{Id: id, Status: model.Active}}
+				ctrl := gomock.NewController(t)
+				creator, getter := NewMocktripCreator(ctrl), NewMocktripGetter(ctrl)
+				activity, lister := NewMocktripActivity(ctrl), NewMockpositionLister(ctrl)
+				value := &model.Trip{Id: id, Status: model.Active}
+				var cause error
 				if test.err != nil {
-					stub.err = fmt.Errorf("wrapped: %w", test.err)
+					cause = fmt.Errorf("wrapped: %w", test.err)
 				}
-				out, err := call(NewService(t.Context(), stub, stub, stub, stub))
+				switch name {
+				case "CreateTrip":
+					creator.EXPECT().CreateTrip(gomock.Any(), gomock.Any(), (*uuid.UUID)(nil)).Return(value, true, cause)
+				case "GetTrip":
+					getter.EXPECT().GetTrip(gomock.Any(), id).Return(value, cause)
+				case "FinishTrip":
+					activity.EXPECT().FinishTrip(gomock.Any(), id).Return(value, cause)
+				case "AddPosition":
+					activity.EXPECT().Create(gomock.Any(), gomock.Any()).Return(&model.TripPosition{TripID: id}, cause)
+				case "ListPositions":
+					lister.EXPECT().List(gomock.Any(), id).Return([]model.TripPosition{{TripID: id}}, cause)
+				}
+				out, err := call(NewService(t.Context(), creator, getter, activity, lister))
 				if status.Code(err) != test.code {
 					t.Fatalf("got %v, want %s", err, test.code)
 				}

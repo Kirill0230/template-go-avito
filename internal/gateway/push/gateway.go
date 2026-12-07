@@ -3,7 +3,6 @@ package push
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,11 +11,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/Kirill0230/template-go-avito/internal/generated/push/v1"
 	"github.com/Kirill0230/template-go-avito/internal/infra/rpc"
-	"github.com/Kirill0230/template-go-avito/internal/infra/telemetry"
 )
 
 type Gateway struct {
@@ -24,17 +21,16 @@ type Gateway struct {
 	client   pushv1.PushServiceClient
 	timeout  time.Duration
 	duration rpc.Duration
-	logger   *slog.Logger
 }
 
-func NewGateway(address string, timeout time.Duration, duration rpc.Duration, logger *slog.Logger) (*Gateway, error) {
+func NewGateway(address string, timeout time.Duration, duration rpc.Duration) (*Gateway, error) {
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, fmt.Errorf("create push gRPC client: %w", err)
 	}
 	return &Gateway{
 		conn: conn, client: pushv1.NewPushServiceClient(conn),
-		timeout: timeout, duration: duration, logger: logger,
+		timeout: timeout, duration: duration,
 	}, nil
 }
 
@@ -62,7 +58,6 @@ func (g *Gateway) RequestPosition(ctx context.Context, driverID, tripID uuid.UUI
 	g.duration.Record(ctx, method, start, err)
 	if err != nil {
 		span.RecordError(err)
-		telemetry.WithTrace(ctx, g.logger).ErrorContext(ctx, "push gRPC call failed", "grpc_code", status.Code(err).String(), "error", err)
 		return fmt.Errorf("send position push: %w", err)
 	}
 	return nil

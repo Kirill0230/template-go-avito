@@ -13,7 +13,6 @@ service TripService {
   rpc AddPosition(AddPositionRequest) returns (Position);
   rpc ListPositions(ListPositionsRequest) returns (ListPositionsResponse);
 
-  // Задание со звёздочкой: подписка на координаты поездки.
   rpc WatchTripPositions(WatchTripPositionsRequest) returns (stream Position);
 }
 

@@ -15,21 +15,16 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/Kirill0230/template-go-avito/internal/infra/telemetry"
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
 const (
 	tripCompleted = "trip.completed"
-	brokerTimeout = 2 * time.Second
 	resultOK      = "ok"
 )
 
-type recordProducer interface {
-	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
-}
-
 type Producer struct {
+	timeout time.Duration
 	client  recordProducer
 	topic   string
 	metrics metrics
@@ -49,7 +44,7 @@ type tripCompletedEvent struct {
 }
 
 func (p *Producer) PublishCompleted(ctx context.Context, trip model.Trip) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), brokerTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)
 	defer cancel()
 	ctx, span := otel.Tracer("tripgo/kafka").Start(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(attribute.String("messaging.destination.name", p.topic)))
@@ -60,7 +55,7 @@ func (p *Producer) PublishCompleted(ctx context.Context, trip model.Trip) {
 	if err != nil {
 		result = "error"
 		span.RecordError(err)
-		telemetry.WithTrace(ctx, p.logger).ErrorContext(ctx, "publish trip completion failed", "trip_id", trip.Id, "error", err)
+		p.logger.ErrorContext(ctx, "publish trip completion failed", "trip_id", trip.Id, "error", err)
 	}
 	p.metrics.published.Add(ctx, 1, metric.WithAttributes(attribute.String("event_type", tripCompleted), attribute.String("result", result)))
 }

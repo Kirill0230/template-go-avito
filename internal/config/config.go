@@ -27,11 +27,13 @@ type Config struct {
 }
 
 type BrokerConfig struct {
-	Brokers       []string
-	EventsTopic   string
-	CommandsTopic string
-	DLQTopic      string
-	Group         string
+	RequestTimeout time.Duration
+	CommandTimeout time.Duration
+	Brokers        []string
+	EventsTopic    string
+	CommandsTopic  string
+	DLQTopic       string
+	Group          string
 }
 
 type PositionsConfig struct {
@@ -202,6 +204,16 @@ func loadMessaging(cfg *Config) error {
 		}
 		cfg.Broker.Brokers = append(cfg.Broker.Brokers, strings.TrimSpace(broker))
 	}
+	var err error
+	cfg.Broker.RequestTimeout, err = requireDuration("BROKER_REQUEST_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	cfg.Broker.CommandTimeout, err = requireDuration("TRIP_COMMAND_TIMEOUT")
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 

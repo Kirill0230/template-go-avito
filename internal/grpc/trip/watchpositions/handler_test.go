@@ -72,7 +72,7 @@ func watch(t *testing.T, shutdown context.Context) (observableActivity, uuid.UUI
 	done := make(chan error, 1)
 	go func() {
 		err := watchpositions.Handle(shutdown, act, &tripv1.WatchTripPositionsRequest{TripId: id.String()}, s)
-		cancel() // gRPC closes the per-RPC context when its handler returns.
+		cancel()
 		done <- err
 	}()
 	await(t, act.ready)

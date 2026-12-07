@@ -11,11 +11,7 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
-type Service interface {
-	Create(context.Context, model.TripPosition) (*model.TripPosition, error)
-}
-
-func Handle(ctx context.Context, svc Service, request *tripv1.AddPositionRequest) (*tripv1.Position, error) {
+func Handle(ctx context.Context, svc service, request *tripv1.AddPositionRequest) (*tripv1.Position, error) {
 	input, err := FromRequest(request)
 	if err != nil {
 		return nil, err

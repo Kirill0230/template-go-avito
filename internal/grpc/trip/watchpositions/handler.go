@@ -4,21 +4,15 @@ import (
 	"context"
 	"time"
 
-	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	tripv1 "github.com/Kirill0230/template-go-avito/internal/generated/trip/v1"
 	"github.com/Kirill0230/template-go-avito/internal/grpc/trip/transport"
 	"github.com/Kirill0230/template-go-avito/internal/model"
-	"github.com/Kirill0230/template-go-avito/internal/usecase/trip/activity"
 )
 
-type Service interface {
-	Subscribe(context.Context, uuid.UUID) (*activity.Subscription, func(), error)
-}
-
-func Handle(shutdown context.Context, svc Service, request *tripv1.WatchTripPositionsRequest, stream tripv1.TripService_WatchTripPositionsServer) error {
+func Handle(shutdown context.Context, svc service, request *tripv1.WatchTripPositionsRequest, stream tripv1.TripService_WatchTripPositionsServer) error {
 	id, err := transport.ParseID(request.GetTripId(), "trip_id")
 	if err != nil {
 		return err
@@ -32,7 +26,6 @@ func Handle(shutdown context.Context, svc Service, request *tripv1.WatchTripPosi
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 
-	// Returning the RPC releases a Send blocked by HTTP/2 flow control.
 	sendDone := make(chan error, 1)
 	go func() { sendDone <- sendPositions(ctx, stream, sub.Positions()) }()
 	select {

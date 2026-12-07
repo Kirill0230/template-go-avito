@@ -64,12 +64,24 @@ func run() error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
-	app.GRPCHealth.Shutdown()
+	return errors.Join(runErr, withinShutdownBudget(shutdownCtx, func() error {
+		app.GRPCHealth.Shutdown()
+		httpDone := make(chan error, 1)
+		go func() { httpDone <- server.Shutdown(shutdownCtx) }()
+		grpcErr := shutdownGRPC(shutdownCtx, app.GRPC)
+		return errors.Join(<-httpDone, grpcErr, app.Shutdown(shutdownCtx))
+	}))
+}
 
-	httpDone := make(chan error, 1)
-	go func() { httpDone <- server.Shutdown(shutdownCtx) }()
-	grpcErr := shutdownGRPC(shutdownCtx, app.GRPC)
-	return errors.Join(runErr, <-httpDone, grpcErr, app.Shutdown(shutdownCtx))
+func withinShutdownBudget(ctx context.Context, shutdown func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- shutdown() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("shutdown budget exhausted: %w", ctx.Err())
+	}
 }
 
 func shutdownGRPC(ctx context.Context, server *grpc.Server) error {

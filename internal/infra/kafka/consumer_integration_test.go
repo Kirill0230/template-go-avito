@@ -56,7 +56,7 @@ func TestCommandsThroughKafka(t *testing.T) {
 	}
 
 	assertDeadLetters(t, ctx, cfg, conflict, broken)
-	waitForCommit(t, ctx, cfg, kadm.NewClient(writer), following.Offset+1)
+	waitForCommit(t, ctx, cfg, kadm.NewClient(writer), 0, following.Offset+1)
 	for _, entry := range []struct{ driver, command uuid.UUID }{{driver, first}, {nextDriver, next}} {
 		var count int
 		err := pool.QueryRow(ctx, "SELECT count(*) FROM trips WHERE driver_id = $1", entry.driver).Scan(&count)
@@ -74,7 +74,7 @@ func prepareBroker(t *testing.T, ctx context.Context, brokers []string) (config.
 	t.Helper()
 	prefix := "lab4-test-" + uuid.NewString()
 	cfg := config.BrokerConfig{
-		Brokers: brokers, Group: prefix, EventsTopic: prefix + "-events",
+		Brokers: brokers, RequestTimeout: 2 * time.Second, CommandTimeout: 5 * time.Second, Group: prefix, EventsTopic: prefix + "-events",
 		CommandsTopic: prefix + "-commands", DLQTopic: prefix + "-dlq",
 	}
 	writer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
@@ -84,7 +84,7 @@ func prepareBroker(t *testing.T, ctx context.Context, brokers []string) (config.
 	t.Cleanup(writer.Close)
 	admin := kadm.NewClient(writer)
 	topics := []string{cfg.EventsTopic, cfg.CommandsTopic, cfg.DLQTopic}
-	responses, err := admin.CreateTopics(ctx, 1, 1, nil, topics...)
+	responses, err := admin.CreateTopics(ctx, 2, 1, nil, topics...)
 	if err != nil || responses.Error() != nil {
 		t.Fatalf("create test topics: %v %v", err, responses.Error())
 	}
@@ -183,14 +183,14 @@ func assertDeadLetters(t *testing.T, ctx context.Context, cfg config.BrokerConfi
 	}
 }
 
-func waitForCommit(t *testing.T, ctx context.Context, cfg config.BrokerConfig, admin *kadm.Client, desired int64) {
+func waitForCommit(t *testing.T, ctx context.Context, cfg config.BrokerConfig, admin *kadm.Client, partition int32, desired int64) {
 	t.Helper()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		offsets, err := admin.FetchOffsets(ctx, cfg.Group)
 		if err == nil {
-			offset, ok := offsets.Lookup(cfg.CommandsTopic, 0)
+			offset, ok := offsets.Lookup(cfg.CommandsTopic, partition)
 			if ok && offset.Err == nil && offset.At == desired {
 				return
 			}
@@ -201,4 +201,73 @@ func waitForCommit(t *testing.T, ctx context.Context, cfg config.BrokerConfig, a
 		case <-ticker.C:
 		}
 	}
+}
+
+type partitionProbe struct {
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (p partitionProbe) Handle(ctx context.Context, value []byte) (bool, error) {
+	if string(value) != "slow" {
+		return false, nil
+	}
+	close(p.started)
+	select {
+	case <-p.release:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func TestFastPartitionCommitsWhileSlowPartitionIsBusy(t *testing.T) {
+	brokers := os.Getenv("BROKER_BROKERS")
+	if brokers == "" {
+		t.Skip("BROKER_BROKERS is required")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cfg, writer := prepareBroker(t, ctx, strings.Split(brokers, ","))
+	release := make(chan struct{})
+	probe := partitionProbe{started: make(chan struct{}), release: release}
+	clients, err := kafka.New(cfg, probe, noop.NewMeterProvider().Meter("integration"), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		clients.Consumer.Run(pollCtx, ctx)
+	}()
+	t.Cleanup(func() {
+		close(release)
+		stop()
+		<-done
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := clients.Close(closeCtx); err != nil {
+			t.Error(err)
+		}
+	})
+
+	slow := &kgo.Record{Topic: cfg.CommandsTopic, Partition: 0, Value: []byte("slow")}
+	if err := writer.ProduceSync(ctx, slow).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-probe.started:
+	case <-ctx.Done():
+		t.Fatal("slow partition never started")
+	}
+
+	fastCtx, cancelFast := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelFast()
+	fast := &kgo.Record{Topic: cfg.CommandsTopic, Partition: 1, Value: []byte("fast")}
+	if err := writer.ProduceSync(fastCtx, fast).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	waitForCommit(t, fastCtx, cfg, kadm.NewClient(writer), 1, fast.Offset+1)
 }
