@@ -62,6 +62,13 @@ func Problem(err error) (int, api.Problem) {
 	}
 }
 
+func PositionProblem(err error) (int, api.Problem) {
+	if errors.Is(err, domaintrip.ErrInvalidCoordinates) || errors.Is(err, domaintrip.ErrInvalidRecordedAt) {
+		return newProblem(http.StatusBadRequest, "invalid_request", err.Error())
+	}
+	return Problem(err)
+}
+
 func newProblem(status int32, code, detail string) (int, api.Problem) {
 	return int(status), api.Problem{
 		Type: "https://tripgo.example/problems/" +

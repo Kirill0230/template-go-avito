@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	domaintrip "github.com/Kirill0230/template-go-avito/internal/domain/trip"
 	api "github.com/Kirill0230/template-go-avito/internal/generated"
 	"github.com/Kirill0230/template-go-avito/internal/http/domainerror"
 	"github.com/Kirill0230/template-go-avito/internal/http/response"
@@ -59,11 +58,7 @@ func (h *Handler) CreateTripPosition(w http.ResponseWriter, r *http.Request, tri
 		RecordedAt: *body.RecordedAt,
 	})
 	if err != nil {
-		if errors.Is(err, domaintrip.ErrInvalidCoordinates) || errors.Is(err, domaintrip.ErrInvalidRecordedAt) {
-			response.WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		status, problem := domainerror.Problem(err)
+		status, problem := domainerror.PositionProblem(err)
 		response.WriteProblem(w, r, status, problem, err)
 		return
 	}

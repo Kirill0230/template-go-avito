@@ -56,3 +56,18 @@ func (m *TripMetrics) TripCreated(ctx context.Context) {
 func (m *TripMetrics) TripCompleted(ctx context.Context) {
 	m.completed.Add(ctx, 1)
 }
+
+func ObserveActiveTrips(meter metric.Meter, count func(context.Context) (int64, error)) (metric.Registration, error) {
+	gauge, err := meter.Int64ObservableGauge("tripgo.trips.active", metric.WithUnit("{trip}"))
+	if err != nil {
+		return nil, fmt.Errorf("create active trips gauge: %w", err)
+	}
+	return meter.RegisterCallback(func(ctx context.Context, observer metric.Observer) error {
+		active, err := count(ctx)
+		if err != nil {
+			return err
+		}
+		observer.ObserveInt64(gauge, active)
+		return nil
+	}, gauge)
+}

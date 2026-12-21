@@ -24,7 +24,7 @@ func NewLogger(serviceName, levelText string) (*slog.Logger, error) {
 		},
 	)
 
-	logger := slog.New(handler).With(
+	logger := slog.New(traceHandler{handler}).With(
 		slog.String("service", serviceName),
 	)
 

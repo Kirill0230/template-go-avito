@@ -7,7 +7,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/resource"
 )
 
 func NewMeterProvider(ctx context.Context) (*sdkmetric.MeterProvider, error) {
@@ -19,11 +18,7 @@ func NewMeterProvider(ctx context.Context) (*sdkmetric.MeterProvider, error) {
 		)
 	}
 
-	res, err := resource.New(
-		ctx,
-		resource.WithFromEnv(),
-		resource.WithTelemetrySDK(),
-	)
+	res, err := newResource(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"create metric resource: %w",
