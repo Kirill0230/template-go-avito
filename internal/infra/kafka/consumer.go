@@ -20,6 +20,7 @@ import (
 	"github.com/Kirill0230/template-go-avito/internal/config"
 	"github.com/Kirill0230/template-go-avito/internal/consumer/tripcommands"
 	domain "github.com/Kirill0230/template-go-avito/internal/domain/trip"
+	"github.com/Kirill0230/template-go-avito/internal/infra/resilience"
 )
 
 const (
@@ -31,6 +32,7 @@ const (
 )
 
 type Consumer struct {
+	retry          resilience.Retry
 	requestTimeout time.Duration
 	commandTimeout time.Duration
 	rebalance      <-chan struct{}
@@ -56,7 +58,7 @@ func New(cfg config.BrokerConfig, handler commandHandler, meter metric.Meter, lo
 	if err != nil {
 		return nil, err
 	}
-	writer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordDeliveryTimeout(cfg.RequestTimeout))
+	writer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordDeliveryTimeout(cfg.RequestTimeout), kgo.RecordRetries(0), kgo.AllowIdempotentProduceCancellation())
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
@@ -77,9 +79,10 @@ func New(cfg config.BrokerConfig, handler commandHandler, meter metric.Meter, lo
 	}
 	return &Clients{
 		writer:   writer,
-		Producer: &Producer{client: writer, topic: cfg.EventsTopic, timeout: cfg.RequestTimeout, metrics: m, logger: logger},
+		Producer: &Producer{retry: resilience.NewRetry(cfg.Retry), client: boundedWriter{client: writer}, topic: cfg.EventsTopic, timeout: cfg.RequestTimeout, metrics: m, logger: logger},
 		Consumer: &Consumer{
-			reader: reader, requestTimeout: cfg.RequestTimeout, commandTimeout: cfg.CommandTimeout, rebalance: rebalance, writer: writer, admin: kadm.NewClient(writer), handler: handler,
+			retry:  resilience.NewRetry(cfg.Retry),
+			reader: reader, requestTimeout: cfg.RequestTimeout, commandTimeout: cfg.CommandTimeout, rebalance: rebalance, writer: boundedWriter{client: writer}, admin: kadm.NewClient(writer), handler: handler,
 			logger: logger, metrics: m, topic: cfg.CommandsTopic, dlq: cfg.DLQTopic, group: cfg.Group,
 		},
 	}, nil
@@ -314,7 +317,7 @@ func (c *Consumer) deadLetter(ctx context.Context, record *kgo.Record, cause err
 			header("dlq.occurred_at", time.Now().UTC().Format(time.RFC3339Nano)),
 		),
 	}
-	return publish(ctx, c.writer, c.metrics, dead)
+	return publish(ctx, c.writer, c.metrics, c.retry, dead)
 }
 
 func dlqReason(err error) string {

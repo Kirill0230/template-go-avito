@@ -28,6 +28,7 @@ import (
 	createhandler "github.com/Kirill0230/template-go-avito/internal/http/trip/create"
 	finishhandler "github.com/Kirill0230/template-go-avito/internal/http/trip/finish"
 	gethandler "github.com/Kirill0230/template-go-avito/internal/http/trip/get"
+	"github.com/Kirill0230/template-go-avito/internal/infra/cache"
 	"github.com/Kirill0230/template-go-avito/internal/infra/kafka"
 	"github.com/Kirill0230/template-go-avito/internal/infra/postgres"
 	"github.com/Kirill0230/template-go-avito/internal/infra/postgres/transaction"
@@ -65,6 +66,8 @@ type Container struct {
 	stopConsumer   context.CancelFunc
 	abortConsumer  context.CancelFunc
 	consumerDone   chan struct{}
+	stopCache      context.CancelFunc
+	cacheDone      chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error) {
@@ -164,6 +167,11 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 	createService := createusecase.NewService(tripRepo, tripStatusHistoryRepo, idempotencyRepo, txManager, tripMetrics)
 
 	getService := getusecase.NewService(tripRepo)
+	trips, err := cache.NewTrips(getService.GetTrip, cfg.Cache.TTL, cfg.Cache.Shards, cfg.Cache.MaxEntries, time.Now, meter)
+	if err != nil {
+		return nil, fmt.Errorf("create trip cache: %w", err)
+	}
+	createService.SetInvalidator(trips.Invalidate)
 
 	finishService := finishusecase.NewService(tripRepo, tripStatusHistoryRepo, txManager, tripMetrics)
 
@@ -177,6 +185,10 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 	}
 	pushGateway, err := pushgateway.NewGateway(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, clientDuration)
 	if err != nil {
+		return nil, err
+	}
+	if err := pushGateway.ConfigureResilience(cfg.Push.Retry, cfg.Push.RPS, cfg.Push.Burst, meter); err != nil {
+		_ = pushGateway.Close()
 		return nil, err
 	}
 	commandService := createusecase.NewCommandService(createService, processedcommand.New(pool, cfg.DatabaseQueryTimeout))
@@ -205,10 +217,11 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 
 	createHandler := createhandler.NewHandler(createService, logger)
 
-	getHandler := gethandler.NewHandler(getService)
+	getHandler := gethandler.NewHandler(trips)
 
-	tripActivity := activity.New(positionCreateService, finishService, getService, broker.Producer)
-	grpcService := grpctrip.NewService(ctx, createService, getService, tripActivity, positionListService)
+	tripActivity := activity.New(positionCreateService, finishService, trips, broker.Producer)
+	tripActivity.SetInvalidator(trips.Invalidate)
+	grpcService := grpctrip.NewService(ctx, createService, trips, tripActivity, positionListService)
 	grpcServer, grpcHealth := grpcserver.New(grpcService, logger, serverDuration)
 
 	finishHandler := finishhandler.NewHandler(tripActivity, logger)
@@ -223,6 +236,13 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 	)
 
 	handler := httpserver.NewRouter(server, logger, httpMetrics)
+
+	cacheCtx, stopCache := context.WithCancel(ctx)
+	cacheDone := make(chan struct{})
+	go func() {
+		defer close(cacheDone)
+		trips.Run(cacheCtx)
+	}()
 
 	positionWorker.Start(ctx)
 	consumerCtx, stopConsumer := context.WithCancel(context.WithoutCancel(ctx))
@@ -248,10 +268,14 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, startupErr error
 		stopConsumer:   stopConsumer,
 		abortConsumer:  abortConsumer,
 		consumerDone:   consumerDone,
+		stopCache:      stopCache,
+		cacheDone:      cacheDone,
 	}, nil
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
+	c.stopCache()
+	<-c.cacheDone
 	c.stopConsumer()
 	defer c.abortConsumer()
 	stopAbort := context.AfterFunc(ctx, c.abortConsumer)

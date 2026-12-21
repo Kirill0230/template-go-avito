@@ -3,18 +3,22 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/Kirill0230/template-go-avito/internal/infra/resilience"
 	"github.com/Kirill0230/template-go-avito/internal/model"
 )
 
@@ -24,11 +28,35 @@ const (
 )
 
 type Producer struct {
+	retry   resilience.Retry
 	timeout time.Duration
 	client  recordProducer
 	topic   string
 	metrics metrics
 	logger  *slog.Logger
+}
+
+type boundedWriter struct {
+	client *kgo.Client
+}
+
+func (w boundedWriter) ProduceSync(ctx context.Context, records ...*kgo.Record) kgo.ProduceResults {
+	results := make(chan kgo.ProduceResult, len(records))
+	for _, record := range records {
+		w.client.Produce(ctx, record, func(record *kgo.Record, err error) {
+			results <- kgo.ProduceResult{Record: record, Err: err}
+		})
+	}
+	acknowledged := make(kgo.ProduceResults, 0, len(records))
+	for range records {
+		select {
+		case result := <-results:
+			acknowledged = append(acknowledged, result)
+		case <-ctx.Done():
+			return kgo.ProduceResults{{Err: ctx.Err()}}
+		}
+	}
+	return acknowledged
 }
 
 type tripCompletedEvent struct {
@@ -44,7 +72,7 @@ type tripCompletedEvent struct {
 }
 
 func (p *Producer) PublishCompleted(ctx context.Context, trip model.Trip) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	ctx, span := otel.Tracer("tripgo/kafka").Start(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(attribute.String("messaging.destination.name", p.topic)))
@@ -77,15 +105,26 @@ func (p *Producer) publishCompleted(ctx context.Context, trip model.Trip) error 
 	}}
 	otel.GetTextMapPropagator().Inject(ctx, recordCarrier{record})
 
-	return publish(ctx, p.client, p.metrics, record)
+	return publish(ctx, p.client, p.metrics, p.retry, record)
 }
 
-func publish(ctx context.Context, client recordProducer, m metrics, record *kgo.Record) error {
+func publish(ctx context.Context, client recordProducer, m metrics, retry resilience.Retry, record *kgo.Record) error {
 	start := time.Now()
-	err := client.ProduceSync(ctx, record).FirstErr()
+	err := retry.Do(ctx, kafkaRetry, func(ctx context.Context) error {
+		attempt := *record
+		return client.ProduceSync(ctx, &attempt).FirstErr()
+	})
 	m.publishDuration.Record(ctx, time.Since(start).Seconds(),
 		metric.WithAttributes(attribute.String("messaging.destination.name", record.Topic)))
 	return err
+}
+
+func kafkaRetry(err error) resilience.Decision {
+	var network net.Error
+	return resilience.Decision{Retry: kerr.IsRetriable(err) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kgo.ErrRecordTimeout) ||
+		errors.Is(err, kgo.ErrRecordRetries) ||
+		(errors.As(err, &network) && network.Timeout())}
 }
 
 func header(key, value string) kgo.RecordHeader {

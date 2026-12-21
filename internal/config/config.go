@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+
+	"github.com/Kirill0230/template-go-avito/internal/infra/resilience"
 )
 
 type Config struct {
@@ -16,6 +18,7 @@ type Config struct {
 	Broker    BrokerConfig
 	Positions PositionsConfig
 	Push      PushConfig
+	Cache     CacheConfig
 	LogLevel  string
 
 	DatabaseURL             string
@@ -27,6 +30,7 @@ type Config struct {
 }
 
 type BrokerConfig struct {
+	Retry          resilience.Policy
 	RequestTimeout time.Duration
 	CommandTimeout time.Duration
 	Brokers        []string
@@ -45,6 +49,9 @@ type PositionsConfig struct {
 }
 
 type PushConfig struct {
+	Retry          resilience.Policy
+	RPS            float64
+	Burst          int
 	GRPCAddr       string
 	RequestTimeout time.Duration
 }
@@ -175,6 +182,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if err := loadLab5(&cfg); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 

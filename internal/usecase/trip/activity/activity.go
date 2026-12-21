@@ -27,15 +27,20 @@ type shard struct {
 }
 
 type Service struct {
-	creator   positionCreator
-	finisher  tripFinisher
-	getter    tripGetter
-	publisher completedPublisher
-	shards    [64]shard
+	creator    positionCreator
+	finisher   tripFinisher
+	getter     tripGetter
+	publisher  completedPublisher
+	invalidate func(context.Context, uuid.UUID)
+	shards     [64]shard
 }
 
 func New(creator positionCreator, finisher tripFinisher, getter tripGetter, publisher completedPublisher) *Service {
 	return &Service{creator: creator, finisher: finisher, getter: getter, publisher: publisher}
+}
+
+func (s *Service) SetInvalidator(invalidate func(context.Context, uuid.UUID)) {
+	s.invalidate = invalidate
 }
 
 func (s *Service) shard(id uuid.UUID) *shard {
@@ -50,6 +55,9 @@ func (s *Service) Create(ctx context.Context, position model.TripPosition) (*mod
 	saved, err := s.creator.Create(ctx, position)
 	if err != nil {
 		return nil, err
+	}
+	if s.invalidate != nil {
+		s.invalidate(ctx, position.TripID)
 	}
 	for subscriber := range shard.subs[position.TripID] {
 		select {
@@ -80,6 +88,9 @@ func (s *Service) finish(ctx context.Context, id uuid.UUID) (*model.Trip, error)
 	completed, err := s.finisher.FinishTrip(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if s.invalidate != nil {
+		s.invalidate(ctx, id)
 	}
 	for subscriber := range shard.subs[id] {
 		close(subscriber.positions)

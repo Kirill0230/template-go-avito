@@ -11,10 +11,12 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/Kirill0230/template-go-avito/internal/gateway/push"
 	pushv1 "github.com/Kirill0230/template-go-avito/internal/generated/push/v1"
+	"github.com/Kirill0230/template-go-avito/internal/infra/resilience"
 	"github.com/Kirill0230/template-go-avito/internal/infra/rpc"
 )
 
@@ -93,5 +95,47 @@ func TestGatewayDistinguishesStatuses(t *testing.T) {
 				t.Fatalf("got %v, want %s", err, code)
 			}
 		})
+	}
+}
+
+func TestGatewayRetriesWithServerDelayAndStableRequestID(t *testing.T) {
+	requests := make(chan string, 3)
+	gateway := servePush(t, stub{send: func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		requests <- req.GetRequestId()
+		if len(requests) == 1 {
+			if err := grpc.SetTrailer(ctx, metadata.Pairs("retry-after", "0")); err != nil {
+				return nil, err
+			}
+			return nil, status.Error(codes.ResourceExhausted, "retry")
+		}
+		return &pushv1.SendPushResponse{}, nil
+	}}, time.Second)
+	policy := resilience.Policy{Attempts: 2, Initial: time.Hour, Max: time.Hour, Multiplier: 2}
+	if err := gateway.ConfigureResilience(policy, 1, 2, noop.NewMeterProvider().Meter("test")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("received %d attempts", len(requests))
+	}
+	if first, second := <-requests, <-requests; first != second {
+		t.Fatalf("request IDs differ: %s, %s", first, second)
+	}
+}
+
+func TestGatewayDoesNotRetryInvalidArgument(t *testing.T) {
+	requests := make(chan struct{}, 3)
+	gateway := servePush(t, stub{send: func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		requests <- struct{}{}
+		return nil, status.Error(codes.InvalidArgument, "invalid")
+	}}, time.Second)
+	if err := gateway.ConfigureResilience(resilience.Policy{Attempts: 3}, 1, 3, noop.NewMeterProvider().Meter("test")); err != nil {
+		t.Fatal(err)
+	}
+	err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New())
+	if status.Code(err) != codes.InvalidArgument || len(requests) != 1 {
+		t.Fatalf("attempts=%d err=%v", len(requests), err)
 	}
 }

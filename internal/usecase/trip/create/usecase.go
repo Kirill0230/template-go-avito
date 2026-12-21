@@ -17,6 +17,7 @@ type Service struct {
 	idempotencyRepo       idempotencyKeyRepository
 	tx                    txManager
 	metrics               tripMetrics
+	invalidate            func(context.Context, uuid.UUID)
 }
 
 func NewService(
@@ -35,10 +36,21 @@ func NewService(
 	}
 }
 
+func (s *Service) SetInvalidator(invalidate func(context.Context, uuid.UUID)) {
+	s.invalidate = invalidate
+}
+
+func (s *Service) created(ctx context.Context, id uuid.UUID) {
+	if s.invalidate != nil {
+		s.invalidate(ctx, id)
+	}
+	s.metrics.TripCreated(ctx)
+}
+
 func (s *Service) CreateTrip(ctx context.Context, modelTrip model.Trip, idempotencyKey *uuid.UUID) (*model.Trip, bool, error) {
 	result, created, err := s.createTrip(ctx, modelTrip, idempotencyKey)
 	if err == nil && created {
-		s.metrics.TripCreated(ctx)
+		s.created(ctx, result.Id)
 	}
 	return result, created, err
 }
